@@ -1,222 +1,612 @@
-import { useState } from "react";
-import { Link } from "react-router-dom";
-import { useBridge, useToast } from "../lib/store";
-import { CONTACT_LOAD_NUDGE, UNVERIFIED_AFTER_DAYS, daysSince, fmtDate, liveRoles, messagesLast7, roleStatus, thisWeekRange } from "../lib/compute";
-import type { Flag, FlagStatus } from "../data/types";
+import { useCallback, useEffect, useState } from "react";
+import { Link, Navigate, useSearchParams } from "react-router-dom";
+import { api, useBridge, useToast } from "../lib/store";
+import { cbsCountLabel, fmtDate, liveRoles, relDays } from "../lib/compute";
+import type { Company } from "../data/types";
+import AddCompany from "../components/AddCompanyDialog";
+import { clubShort } from "../data/helpers";
+import { Dialog } from "../components/ui";
+import type { Flag } from "../data/types";
+import DataUpload from "../components/DataUpload";
 
-type Tab = "flags" | "interest" | "data" | "metrics";
+type Tab = "data" | "companies" | "speakers" | "flags" | "interest" | "metrics";
 
-/** D2: source per field for the first real seed set. */
-const SOURCES: [string, string, string][] = [
-  ["Funding, valuation, investors", "PitchBook (CBS library access), Crunchbase as backup", "Weekly"],
-  ["Open roles, pay and visa text", "Greenhouse, Lever and Ashby public job APIs, plus careers pages", "Weekly"],
-  ["Headcount and 6-month growth", "LinkedIn company pages, monthly snapshots", "Monthly"],
-  ["CBS people", "Public alumni information and company team pages, then CMC and club alumni lists", "Weekly"],
-  ["Campus and club speakers", "Club event pages and CBS event listings", "Weekly"],
-  ["Replies and response data", "Bridge's own pipeline logs (Mark as sent, logged replies)", "Live"],
-];
+interface Run {
+  id: string;
+  kind: string;
+  started_at: string;
+  finished_at: string | null;
+  status: string;
+  summary: Record<string, unknown> | null;
+}
+interface Speaker {
+  id: string;
+  event_id: string;
+  event_date: string;
+  club: string;
+  event_title: string;
+  speaker_name: string;
+  speaker_title: string;
+  company_name: string;
+  company_status: string;
+  startup: string;
+  company_id: string | null;
+  decision: string;
+  reason: string;
+  source: string;
+}
+interface Removal {
+  id: string;
+  name: string;
+  linkedin_url: string | null;
+  contact_email: string | null;
+  note: string | null;
+  person_id: string | null;
+  person_name: string | null;
+  status: string;
+  created: string;
+}
+interface Overview {
+  flags: Flag[];
+  removals: Removal[];
+  runs: Run[];
+  speakers: Speaker[];
+  imports: { id: string; by_email: string; at: string; summary: Record<string, unknown> }[];
+  funnel: Record<string, number>;
+  freshness: Record<string, number | string>;
+  hiddenCompanies: { id: string; name: string; stage: string | null; one_liner: string | null }[];
+  speakerTies: SpeakerTie[];
+}
+interface SpeakerTie {
+  person_id: string;
+  name: string;
+  current_title: string | null;
+  company_id: string;
+  company_name: string | null;
+  card_kind: string;
+  event_name: string | null;
+  event_date: string | null;
+  club: string | null;
+}
 
-/** "As the product team, we need to": run the weekly refresh, review flags and removal requests, export interest lists, and watch the MVP metrics. */
+/** Product team: the weekly work behind the MVP. Only emails on the team list can open it. */
 export default function TeamOps() {
-  const [tab, setTab] = useState<Tab>("flags");
-  const { db } = useBridge();
-  const openFlags = db.flags.filter((f) => f.status === "Open").length;
+  const { isTeam } = useBridge();
+  const [params, setParams] = useSearchParams();
+  const tab = (params.get("tab") as Tab) ?? "data";
+  const [o, setO] = useState<Overview | null>(null);
+  const load = useCallback(() => api<Overview>("/api/team/overview").then(setO), []);
+  useEffect(() => {
+    if (isTeam) load();
+  }, [isTeam, load]);
+  if (!isTeam) return <Navigate to="/map" replace />;
+  if (!o) return <div className="loading">Loading…</div>;
+  const openFlags = o.flags.filter((f) => f.status === "Open").length + o.removals.filter((r) => r.status === "Open").length;
+  const toReview = o.speakers.filter((s) => s.decision === "review" || s.decision === "add_company").length;
+
   return (
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Product team only</div>
+          <div className="eyebrow">Bridge team only</div>
           <h1>Operations</h1>
-          <p>The weekly work behind the MVP: data refresh, flag and removal review, interest-list exports, and the metrics we're testing.</p>
+          <p>The weekly work behind the MVP: refresh roles, review speaker ties, upload data, handle flags and removal requests, and read the metrics we're testing.</p>
         </div>
-      </div>
-      <div className="banner">
-        Prototype view. Numbers combine the fictional sample students with whatever was done in this browser. In the MVP, only accounts with the Product team role see this page.
       </div>
       <div className="tabs" role="tablist">
         {(
           [
+            ["data", "Data and refresh"],
+            ["companies", `Companies${o.hiddenCompanies.length ? ` (${o.hiddenCompanies.length} taken down)` : ""}`],
+            ["speakers", `Speaker ties${toReview ? ` (${toReview})` : ""}`],
             ["flags", `Flags and removals${openFlags ? ` (${openFlags})` : ""}`],
             ["interest", "Interest lists"],
-            ["data", "Data freshness"],
             ["metrics", "MVP metrics"],
           ] as [Tab, string][]
         ).map(([id, label]) => (
-          <button key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)}>
+          <button key={id} role="tab" aria-selected={tab === id} onClick={() => setParams({ tab: id })}>
             {label}
           </button>
         ))}
       </div>
-      {tab === "flags" && <Flags />}
+      {tab === "data" && <DataTab o={o} reload={load} />}
+      {tab === "companies" && <CompaniesTab o={o} reload={load} />}
+      {tab === "speakers" && <Speakers o={o} reload={load} />}
+      {tab === "flags" && <Flags o={o} reload={load} />}
       {tab === "interest" && <Interest />}
-      {tab === "data" && <DataFreshness />}
-      {tab === "metrics" && <Metrics />}
+      {tab === "metrics" && <Metrics o={o} />}
     </>
   );
 }
 
-function targetName(f: Flag, db: ReturnType<typeof useBridge>["db"]) {
-  if (f.targetType === "Company") return { name: db.companies.find((c) => c.id === f.targetId)?.name ?? f.targetId, companyId: f.targetId };
-  if (f.targetType === "Role") {
-    const r = db.roles.find((x) => x.id === f.targetId);
-    const c = db.companies.find((x) => x.id === r?.companyId);
-    return { name: `${r?.titleAsPosted ?? f.targetId}, ${c?.name ?? ""}`, companyId: c?.id };
-  }
-  const p = db.people.find((x) => x.id === f.targetId);
-  const pos = db.positions.find((x) => x.personId === f.targetId);
-  return { name: p?.name ?? f.targetId, companyId: pos?.companyId };
-}
-
-function Flags() {
-  const { db, setFlagStatus, hidePerson, unhidePerson } = useBridge();
+function DataTab({ o, reload }: { o: Overview; reload: () => void }) {
+  const { reload: reloadApp } = useBridge();
   const toast = useToast();
-  const [show, setShow] = useState<"Open" | "All">("Open");
-  const flags = [...db.flags].filter((f) => show === "All" || f.status === "Open").sort((a, b) => b.created.localeCompare(a.created));
-  const set = (f: Flag, s: FlagStatus) => {
-    setFlagStatus(f.id, s);
-    toast(`Marked ${s.toLowerCase()}`);
+  const [busy, setBusy] = useState<string | null>(null);
+  const f = o.freshness;
+
+  const run = async (label: string, path: string) => {
+    setBusy(label);
+    try {
+      const r = await api<Record<string, unknown>>(path, { method: "POST", json: {} });
+      toast(`${label} done: ${Object.entries(r).filter(([, v]) => typeof v === "number").map(([k, v]) => `${v} ${k.replace(/([A-Z])/g, " $1").toLowerCase()}`).slice(0, 4).join(", ")}`);
+      reload();
+      reloadApp();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+    setBusy(null);
   };
   return (
-    <div className="panel">
-      <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
-        <p className="small muted">Reviewed every week. Anyone listed who asks to be removed is hidden within 48 hours.</p>
-        <div className="seg">
-          <button aria-pressed={show === "Open"} onClick={() => setShow("Open")}>
-            Open
-          </button>
-          <button aria-pressed={show === "All"} onClick={() => setShow("All")}>
-            All
-          </button>
+    <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+      <div className="tiles">
+        <div className="tile">
+          <div className="n">{f.open_roles}</div>
+          <div className="l">live NYC business roles</div>
+        </div>
+        <div className={`tile${Number(f.unverified_roles) ? " alert" : ""}`}>
+          <div className="n">{f.unverified_roles}</div>
+          <div className="l">roles not re-verified in 14 days</div>
+        </div>
+        <div className="tile">
+          <div className="n">
+            {f.ai_titles} <span style={{ fontSize: 16, color: "var(--muted)" }}>of {f.titles}</span>
+          </div>
+          <div className="l">posted titles read by AI (the rest by rules)</div>
+        </div>
+        <div className="tile">
+          <div className="n">{f.opted_out}</div>
+          <div className="l">people hidden after a removal request</div>
         </div>
       </div>
-      {flags.length === 0 ? (
-        <div className="empty">No {show === "Open" ? "open " : ""}flags.</div>
-      ) : (
-        <div className="tablewrap">
-          <table className="t">
-            <thead>
-              <tr>
-                <th>Received</th>
-                <th>Card</th>
-                <th>Detail</th>
-                <th>Note</th>
-                <th>Status</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {flags.map((f) => {
-                const t = targetName(f, db);
-                const removal = f.field === "Removal request";
-                const hidden = removal && db.people.find((p) => p.id === f.targetId)?.optedOut;
-                return (
-                  <tr key={f.id}>
-                    <td className="nowrap">
-                      {fmtDate(f.created, { month: "short", day: "numeric" })}
-                      {removal && f.status === "Open" && <div className="small" style={{ color: daysSince(f.created) >= 2 ? "var(--crit)" : "var(--warm)" }}>Due within 48 h</div>}
-                    </td>
-                    <td>
-                      <span className="pill grey">{f.targetType}</span>{" "}
-                      {t.companyId ? <Link to={`/companies/${t.companyId}`}>{t.name}</Link> : t.name}
-                    </td>
-                    <td>{removal ? <span className="pill crit">Removal request</span> : f.field}</td>
-                    <td className="small" style={{ maxWidth: 320 }}>
-                      {f.note || <span className="muted">–</span>}
-                    </td>
-                    <td>
-                      <span className={`pill ${f.status === "Open" ? "warm" : f.status === "Fixed" ? "good" : "grey"}`}>{f.status}</span>
-                      {f.resolved && <div className="small muted">{fmtDate(f.resolved, { month: "short", day: "numeric" })}</div>}
-                    </td>
-                    <td className="nowrap">
-                      {removal ? (
-                        hidden ? (
-                          <button className="btn ghost sm" onClick={() => { unhidePerson(f.targetId); set(f, "Open"); }}>
-                            Undo
-                          </button>
-                        ) : (
-                          <button className="btn sm" onClick={() => { hidePerson(f.targetId); set(f, "Fixed"); }}>
-                            Hide person
-                          </button>
-                        )
-                      ) : f.status === "Open" ? (
-                        <span style={{ display: "inline-flex", gap: 6 }}>
-                          <button className="btn sm" onClick={() => set(f, "Fixed")}>
-                            Fixed
-                          </button>
-                          <button className="btn ghost sm" onClick={() => set(f, "Rejected")}>
-                            Reject
-                          </button>
-                        </span>
-                      ) : (
-                        <button className="linkbtn small" onClick={() => set(f, "Open")}>
-                          Reopen
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+
+      <div className="grid2">
+        <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <h2 style={{ fontSize: 18 }}>Live roles</h2>
+          <p className="small muted">Pulls every company's public job board (Greenhouse, Ashby, Lever), keeps New York and remote-US business roles, and closes postings that disappeared. Runs automatically on the schedule set on the CMC page (monthly by default). Run it on demo morning too.</p>
+          <button className="btn accent" style={{ alignSelf: "flex-start" }} disabled={!!busy} onClick={() => run("Roles refresh", "/api/team/refresh-roles")}>
+            {busy === "Roles refresh" ? "Refreshing 91 job boards…" : "Refresh roles now"}
+          </button>
+          <RunList runs={o.runs.filter((r) => r.kind === "roles")} />
         </div>
+        <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <h2 style={{ fontSize: 18 }}>CBS speakers</h2>
+          <p className="small muted">Reads CBS's public events calendar for speakers and panelists and queues them for review. Members-only club events aren't in the feed; add those by hand in the speaker CSV.</p>
+          <button className="btn ghost" style={{ alignSelf: "flex-start" }} disabled={!!busy} onClick={() => run("Events import", "/api/team/import-events")}>
+            {busy === "Events import" ? "Reading the calendar…" : "Import new CBS events"}
+          </button>
+          <p className="small muted">Oldest company data verified {f.oldest_company ? fmtDate(String(f.oldest_company)) : "–"}.</p>
+          <div style={{ borderTop: "1px solid var(--line)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+            <b className="small">Demo activity</b>
+            <span className="small muted">Simulated students for the CMC view during the presentation. Never shown to students, never counted in the metrics here, cleared with one click.</span>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="btn ghost sm" disabled={!!busy} onClick={() => run("Demo activity", "/api/team/demo-activity")}>
+                Load demo activity
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <h2 style={{ fontSize: 18 }}>Update data</h2>
+        <DataUpload onPublished={reload} />
+        {o.imports.length > 0 && <p className="small muted">Last upload {relDays(o.imports[0].at)} by {o.imports[0].by_email}.</p>}
+      </div>
+    </div>
+  );
+}
+
+function RunList({ runs }: { runs: Run[] }) {
+  if (!runs.length) return <p className="small muted">No runs yet.</p>;
+  return (
+    <div className="history">
+      {runs.slice(0, 4).map((r) => {
+        const s = r.summary as { ok?: number; boards?: number; kept?: number; newRoles?: number; closed?: number; failed?: unknown[] } | null;
+        return (
+          <div key={r.id} className="h">
+            <time>{relDays(r.started_at)}</time>
+            <b>{r.status}</b>
+            {s && (
+              <span className="muted">
+                {" "}
+                · {s.ok}/{s.boards} boards, {s.kept} roles, {s.newRoles} new, {s.closed} closed{s.failed?.length ? `, ${s.failed.length} failed` : ""}
+              </span>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const STATUS_LABEL: Record<string, string> = {
+  venture_backed: "Venture-backed",
+  pe_owned: "PE-owned",
+  public: "Public",
+  acquired: "Acquired",
+  subsidiary: "Subsidiary",
+  investor: "Investor",
+  nonprofit: "Nonprofit",
+  academic: "Academic",
+  corporate_research: "Corporate research",
+  pe_firm: "PE firm",
+  unknown: "Unknown",
+};
+
+function Speakers({ o, reload }: { o: Overview; reload: () => void }) {
+  const { reload: reloadApp } = useBridge();
+  const toast = useToast();
+  const [editing, setEditing] = useState<Speaker | null>(null);
+  const [addingFor, setAddingFor] = useState<Speaker | null>(null);
+  const put = async (id: string, json: Record<string, unknown>) => {
+    try {
+      await api(`/api/team/speakers/${id}`, { method: "PUT", json });
+      reload();
+      reloadApp();
+      return true;
+    } catch (x) {
+      toast((x as Error).message);
+      return false;
+    }
+  };
+  const decide = (id: string, decision: string) => put(id, { decision });
+  const groups: [string, Speaker[]][] = [
+    ["To review", o.speakers.filter((s) => s.decision === "review")],
+    ["Startup, company not in the directory yet", o.speakers.filter((s) => s.decision === "add_company")],
+    ["Approved", o.speakers.filter((s) => s.decision === "approved")],
+    ["Not a startup (PE-owned, public, acquired, investor…)", o.speakers.filter((s) => s.decision === "reject")],
+  ];
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+      <p className="small muted">
+        Speakers at CBS events become warm ties for students in that club. A tie only shows after someone here approves it. Location doesn't matter; ownership does: venture-backed startups count, PE-owned,
+        public and acquired companies don't.
+      </p>
+      <SpeakerTies o={o} reload={reload} />
+      {groups.map(([title, rows]) =>
+        rows.length ? (
+          <div key={title} className="panel">
+            <h2 style={{ fontSize: 17, marginBottom: 8 }}>
+              {title} ({rows.length})
+            </h2>
+            <div className="tablewrap">
+              <table className="t">
+                <thead>
+                  <tr>
+                    <th>Speaker</th>
+                    <th>Company</th>
+                    <th>Event</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((s) => (
+                    <tr key={s.id}>
+                      <td>
+                        <b>{s.speaker_name}</b>
+                        <div className="small muted">{s.speaker_title}</div>
+                      </td>
+                      <td>
+                        {s.company_id ? <Link to={`/companies/${s.company_id}`}>{s.company_name}</Link> : s.company_name}
+                        <div className="small muted">{STATUS_LABEL[s.company_status] ?? s.company_status}</div>
+                        {s.reason && <div className="small muted">{s.reason}</div>}
+                      </td>
+                      <td>
+                        <span className="small">{s.event_title}</span>
+                        <div className="small muted">
+                          {clubShort(s.club)} · {s.event_date}
+                          {/^\d+$/.test(s.event_id) && (
+                            <>
+                              {" · "}
+                              <a href={`https://groups.gsb.columbia.edu/rsvp?id=${s.event_id}`} target="_blank" rel="noreferrer">
+                                Event page
+                              </a>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                      <td style={{ whiteSpace: "nowrap" }}>
+                        <button className="btn ghost sm" onClick={() => setEditing(s)}>
+                          Edit
+                        </button>{" "}
+                        {s.decision === "add_company" && !s.company_id && (
+                          <button className="btn sm" onClick={() => setAddingFor(s)} title="Add this company to Bridge, then approve the speaker">
+                            Add company
+                          </button>
+                        )}
+                        {s.decision === "approved" && (
+                          <button className="btn ghost sm" onClick={() => window.confirm(`Take down ${s.speaker_name}? The tie disappears for students until approved again.`) && decide(s.id, "review")}>
+                            Take down
+                          </button>
+                        )}{" "}
+                        {s.decision !== "approved" && s.company_id && (
+                          <button className="btn sm" onClick={() => decide(s.id, "approved")}>
+                            Approve tie
+                          </button>
+                        )}
+                        {s.decision !== "reject" && (
+                          <button className="btn ghost sm" onClick={() => decide(s.id, "reject")}>
+                            Not a startup
+                          </button>
+                        )}
+                        {s.decision === "reject" && (
+                          <button className="btn ghost sm" onClick={() => decide(s.id, "review")}>
+                            Re-open
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : null
+      )}
+      {editing && (
+        <EditSpeaker
+          title={`Edit ${editing.speaker_name}`}
+          withCompany
+          initial={{ name: editing.speaker_name, title: editing.speaker_title ?? "", eventName: editing.event_title ?? "", eventDate: editing.event_date ?? "", companyId: editing.company_id ?? "" }}
+          onClose={() => setEditing(null)}
+          onSave={async (f) => {
+            const ok = await put(editing.id, { speakerName: f.name, speakerTitle: f.title, eventTitle: f.eventName, eventDate: f.eventDate, ...(f.companyId ? { companyId: f.companyId } : {}) });
+            if (!ok) throw new Error("Not saved");
+            toast(`${f.name} saved.`);
+          }}
+        />
+      )}
+      {addingFor && (
+        <AddCompany
+          initialName={addingFor.company_name}
+          onClose={() => setAddingFor(null)}
+          onSaved={async (id) => {
+            if (await put(addingFor.id, { companyId: id, decision: "approved" })) toast(`${addingFor.company_name} added and ${addingFor.speaker_name} approved.`);
+          }}
+        />
       )}
     </div>
   );
 }
 
-function csvCell(v: string) {
-  return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+function Flags({ o, reload }: { o: Overview; reload: () => void }) {
+  const { db, reload: reloadApp } = useBridge();
+  const toast = useToast();
+  const target = (f: Flag) => {
+    if (f.targetType === "Company") return db.companies.find((c) => c.id === f.targetId)?.name ?? f.targetId;
+    if (f.targetType === "Role") return db.roles.find((r) => r.id === f.targetId)?.titleAsPosted ?? f.targetId;
+    return db.people.find((p) => p.id === f.targetId)?.name ?? f.targetId;
+  };
+  const setFlag = async (id: string, status: string) => {
+    await api(`/api/team/flags/${id}`, { method: "PUT", json: { status } });
+    reload();
+  };
+  const resolve = async (id: string, action: "hide" | "reject") => {
+    await api(`/api/team/removals/${id}`, { method: "PUT", json: { action } });
+    toast(action === "hide" ? "Hidden everywhere." : "Request rejected; the person is visible again.");
+    reload();
+    reloadApp();
+  };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+      <div className="panel">
+        <h2 style={{ fontSize: 17, marginBottom: 8 }}>Removal requests</h2>
+        {o.removals.length ? (
+          <table className="t">
+            <tbody>
+              {o.removals.map((r) => (
+                <tr key={r.id}>
+                  <td>
+                    <b>{r.name}</b>
+                    <div className="small muted">
+                      {r.person_name ? `Matched: ${r.person_name} (hidden right away)` : "No automatic match: find and hide by hand"} · {relDays(r.created)}
+                    </div>
+                    {r.note && <div className="small">{r.note}</div>}
+                  </td>
+                  <td>{r.status}</td>
+                  <td style={{ whiteSpace: "nowrap" }}>
+                    {r.status === "Open" && (
+                      <>
+                        <button className="btn sm" onClick={() => resolve(r.id, "hide")} disabled={!r.person_id}>
+                          Confirm hidden
+                        </button>
+                        <button className="btn ghost sm" onClick={() => resolve(r.id, "reject")}>
+                          Reject
+                        </button>
+                      </>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <p className="small muted">No removal requests.</p>
+        )}
+      </div>
+      <div className="panel">
+        <h2 style={{ fontSize: 17, marginBottom: 8 }}>Flags from students</h2>
+        {o.flags.length ? (
+          <table className="t">
+            <tbody>
+              {o.flags.map((f) => (
+                <tr key={f.id}>
+                  <td>
+                    <b>{target(f)}</b>
+                    <div className="small muted">
+                      {f.targetType} · {f.field} · {relDays(f.created)}
+                    </div>
+                    {f.note && <div className="small">{f.note}</div>}
+                  </td>
+                  <td>{f.status}</td>
+                  <td style={{ whiteSpace: "nowrap" }}>
+                    {f.status === "Open" ? (
+                      <>
+                        <button className="btn sm" onClick={() => setFlag(f.id, "Fixed")}>
+                          Fixed
+                        </button>
+                        <button className="btn ghost sm" onClick={() => setFlag(f.id, "Rejected")}>
+                          Reject
+                        </button>
+                      </>
+                    ) : (
+                      <button className="btn ghost sm" onClick={() => setFlag(f.id, "Open")}>
+                        Re-open
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <p className="small muted">No flags yet.</p>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function Interest() {
   const { db } = useBridge();
-  const rows = db.companies
-    .map((c) => ({ c, entries: db.interest.filter((e) => e.companyId === c.id && !e.removed) }))
-    .sort((a, b) => b.entries.length - a.entries.length);
-  const exportCsv = (companyId: string) => {
-    const c = db.companies.find((x) => x.id === companyId)!;
-    const entries = db.interest.filter((e) => e.companyId === companyId && !e.removed);
-    const lines = [["First name", "Last name", "Email", "Program", "Class year", "Resume file", "Joined", "Consent to share"].join(",")];
-    entries.forEach((e) => {
-      const u = db.users.find((x) => x.id === e.userId);
-      const p = db.profiles.find((x) => x.userId === e.userId);
-      lines.push(
-        [u?.firstName ?? "", u?.lastName ?? "", u?.email ?? "", p?.program ?? "MBA", p?.classYear ?? "", e.resumeName, e.joined.slice(0, 10), e.consentToShare ? "Yes" : "No"].map(csvCell).join(",")
-      );
-    });
-    const blob = new Blob([lines.join("\n")], { type: "text/csv" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `bridge-interest-list-${c.id}-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+  const [q, setQ] = useState("");
+  const list = db.companies.filter((c) => !q || c.name.toLowerCase().includes(q.toLowerCase())).slice(0, 40);
+  return (
+    <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <p className="small muted">Download a company's interest list as CSV, with links to each resume. Only students who gave consent are included. CBS shares the list as one package; it never screens or ranks it.</p>
+      <input className="input" placeholder="Find a company" value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 320 }} />
+      <div className="chips">
+        {list.map((c) => (
+          <a key={c.id} className="chip" href={`/api/team/interest/${c.id}`}>
+            {c.name} ↓
+          </a>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Metrics({ o }: { o: Overview }) {
+  const f = o.funnel;
+  const steps: [string, number][] = [
+    ["Signed in with a CBS email", f.signed_in],
+    ["Finished set-up", f.set_up],
+    ["Saved at least one company", f.saved_one],
+    ["Opened a draft", f.drafted],
+    ["Marked a message sent", f.sent_any],
+  ];
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+      <div className="tiles">
+        <div className="tile">
+          <div className="n">{f.weekly_active}</div>
+          <div className="l">weekly active seekers (North Star: logged outreach in 7 days)</div>
+        </div>
+        <div className="tile">
+          <div className="n">{f.sent}</div>
+          <div className="l">messages marked sent</div>
+        </div>
+        <div className="tile">
+          <div className="n">{f.sent ? `${Math.round((f.replies / f.sent) * 100)}%` : "–"}</div>
+          <div className="l">replies per message sent ({f.replies} replies)</div>
+        </div>
+        <div className="tile">
+          <div className="n">{f.chats}</div>
+          <div className="l">coffee chats logged</div>
+        </div>
+      </div>
+      <div className="panel">
+        <h2 style={{ fontSize: 17, marginBottom: 10 }}>Funnel</h2>
+        <div className="bars">
+          {steps.map(([label, n]) => (
+            <div className="barrow" key={label}>
+              <span>{label}</span>
+              <span>
+                <i style={{ width: `${f.signed_in ? Math.max(3, (n / f.signed_in) * 100) : 0}%` }} />
+              </span>
+              <span>{n}</span>
+            </div>
+          ))}
+        </div>
+        <p className="small muted" style={{ marginTop: 10 }}>
+          {f.interest} interest-list sign-ups. Real students only: simulated demo students are never counted here.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/** Every company in Bridge: edit its basics, take it off the student pages, or put it back. Nothing is deleted. */
+function CompaniesTab({ o, reload }: { o: Overview; reload: () => void }) {
+  const { db, reload: reloadApp } = useBridge();
+  const toast = useToast();
+  const [q, setQ] = useState("");
+  const [editing, setEditing] = useState<Company | null>(null);
+  const [adding, setAdding] = useState(false);
+  const ql = q.trim().toLowerCase();
+  const rows = [
+    ...db.companies.map((c) => ({ id: c.id, name: c.name, stage: c.stage, oneLiner: c.oneLiner, hidden: false, c })),
+    ...o.hiddenCompanies.map((h) => ({ id: h.id, name: h.name, stage: h.stage, oneLiner: h.one_liner, hidden: true, c: null as Company | null })),
+  ]
+    .filter((r) => !ql || `${r.name} ${r.oneLiner ?? ""}`.toLowerCase().includes(ql))
+    .sort((a, b) => Number(b.hidden) - Number(a.hidden) || a.name.localeCompare(b.name));
+  const setHidden = async (id: string, name: string, hidden: boolean) => {
+    if (hidden && !window.confirm(`Take ${name} off the student pages? Its data stays, and you can put it back here.`)) return;
+    try {
+      await api(`/api/team/companies/${id}`, { method: "PUT", json: { hidden } });
+      toast(hidden ? `${name} is off the student pages.` : `${name} is back on the student pages.`);
+      reload();
+      reloadApp();
+    } catch (x) {
+      toast((x as Error).message);
+    }
   };
   return (
     <div className="panel">
-      <p className="small muted" style={{ marginBottom: 12 }}>
-        Every student who joins is on the list, in the order they joined. No screening, no ranking, no cover letters. In the MVP, lists are collected but not sent; the first test is sending one unfiltered list to one willing company.
-      </p>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 10 }}>
+        <div>
+          <h2 style={{ fontSize: 17 }}>Companies ({db.companies.length} live{o.hiddenCompanies.length ? `, ${o.hiddenCompanies.length} taken down` : ""})</h2>
+          <p className="small muted">Taking a company down hides it from Companies, the map, pipelines and the CMC view. Nothing is deleted.</p>
+        </div>
+        <div className="row" style={{ gap: 8 }}>
+          <input className="input" placeholder="Search companies" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 200 }} aria-label="Search companies" />
+          <button className="btn accent sm" onClick={() => setAdding(true)}>
+            + Add a company
+          </button>
+        </div>
+      </div>
       <div className="tablewrap">
         <table className="t">
           <thead>
             <tr>
               <th>Company</th>
-              <th className="num">Students on list</th>
-              <th>Latest join</th>
+              <th>Stage</th>
+              <th>CBS people</th>
+              <th className="num">Live roles</th>
+              <th>Status</th>
               <th />
             </tr>
           </thead>
           <tbody>
-            {rows.map(({ c, entries }) => (
-              <tr key={c.id}>
+            {rows.map((r) => (
+              <tr key={r.id}>
                 <td>
-                  <Link to={`/companies/${c.id}`}>{c.name}</Link>
+                  {r.hidden ? <b>{r.name}</b> : <Link to={`/companies/${r.id}`}>{r.name}</Link>}
+                  <div className="small muted">{r.oneLiner}</div>
                 </td>
-                <td className="num">{entries.length}</td>
-                <td className="small muted">{entries.length ? fmtDate([...entries].sort((a, b) => b.joined.localeCompare(a.joined))[0].joined, { month: "short", day: "numeric" }) : "–"}</td>
-                <td>
-                  <button className="btn ghost sm" disabled={!entries.length} onClick={() => exportCsv(c.id)}>
-                    Export CSV
+                <td className="small">{r.stage ?? "–"}</td>
+                <td className="small">{r.hidden ? "–" : cbsCountLabel(r.id, db)}</td>
+                <td className="num">{r.hidden ? "–" : liveRoles(r.id, db.roles).length}</td>
+                <td>{r.hidden ? <span className="pill grey">Taken down</span> : <span className="pill good">Live</span>}</td>
+                <td style={{ whiteSpace: "nowrap" }}>
+                  {r.c && (
+                    <button className="btn ghost sm" onClick={() => setEditing(r.c)}>
+                      Edit
+                    </button>
+                  )}{" "}
+                  <button className="btn ghost sm" onClick={() => setHidden(r.id, r.name, !r.hidden)}>
+                    {r.hidden ? "Put back" : "Take down"}
                   </button>
                 </td>
               </tr>
@@ -224,227 +614,241 @@ function Interest() {
           </tbody>
         </table>
       </div>
-    </div>
-  );
-}
-
-function DataFreshness() {
-  const { db, runRefresh, refreshedAt } = useBridge();
-  const toast = useToast();
-  const unverified = db.roles.filter((r) => roleStatus(r) === "Unverified");
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-      <div className="panel" style={{ display: "flex", gap: 14, alignItems: "center", flexWrap: "wrap" }}>
-        <div style={{ flex: 1, minWidth: 260 }}>
-          <h2 style={{ fontSize: 18 }}>Weekly AI data refresh</h2>
-          <p className="small muted" style={{ marginTop: 4 }}>
-            Re-collects companies, roles and people from careers pages, ATS job feeds, funding announcements, team pages and CBS event pages, and stamps each entry's Last Verified date. A role not re-verified for {UNVERIFIED_AFTER_DAYS} days shows as Unverified.
-            {refreshedAt && ` Last run ${fmtDate(refreshedAt)}.`}
-          </p>
-        </div>
-        <button
-          className="btn"
-          onClick={() => {
-            runRefresh();
-            toast("Refresh simulated: every open entry re-verified today");
+      {editing && (
+        <EditCompany
+          c={editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            reload();
+            reloadApp();
           }}
-        >
-          Run refresh (simulated)
-        </button>
-      </div>
-
-      {unverified.length > 0 && (
-        <div className="callout warn">
-          {unverified.length} {unverified.length === 1 ? "role is" : "roles are"} Unverified: {unverified.map((r) => `${r.titleAsPosted} (${db.companies.find((c) => c.id === r.companyId)?.name})`).join("; ")}.
-        </div>
+        />
       )}
-
-      <div className="panel">
-        <h2 style={{ fontSize: 18, marginBottom: 6 }}>Where each field comes from</h2>
-        <p className="small muted" style={{ marginBottom: 10 }}>
-          The plan for replacing sample data. Every collected fact keeps its source link and a Last Verified date.
-        </p>
-        <div className="tablewrap">
-          <table className="t">
-            <thead>
-              <tr>
-                <th>Field</th>
-                <th>Source</th>
-                <th>Refresh</th>
-              </tr>
-            </thead>
-            <tbody>
-              {SOURCES.map(([f, src, freq]) => (
-                <tr key={f}>
-                  <td>{f}</td>
-                  <td>{src}</td>
-                  <td className="nowrap">{freq}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div className="panel">
-        <div className="tablewrap">
-          <table className="t">
-            <thead>
-              <tr>
-                <th>Company</th>
-                <th>Company verified</th>
-                <th className="num">Live roles</th>
-                <th className="num">Unverified</th>
-                <th className="num">Closed</th>
-                <th className="num">Oldest live role check</th>
-              </tr>
-            </thead>
-            <tbody>
-              {db.companies.map((c) => {
-                const rs = db.roles.filter((r) => r.companyId === c.id);
-                const live = liveRoles(c.id, db.roles);
-                const oldest = live.length ? Math.max(...live.map((r) => daysSince(r.lastVerified))) : null;
-                return (
-                  <tr key={c.id}>
-                    <td>
-                      <Link to={`/companies/${c.id}`}>{c.name}</Link>
-                    </td>
-                    <td className="nowrap">{fmtDate(c.lastVerified, { month: "short", day: "numeric" })}</td>
-                    <td className="num">{live.length}</td>
-                    <td className="num">{rs.filter((r) => roleStatus(r) === "Unverified").length}</td>
-                    <td className="num">{rs.filter((r) => roleStatus(r) === "Closed").length}</td>
-                    <td className="num">{oldest === null ? "–" : `${oldest} d`}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      {adding && (
+        <AddCompany
+          onClose={() => setAdding(false)}
+          onSaved={() => {
+            reload();
+            reloadApp();
+          }}
+        />
+      )}
     </div>
   );
 }
 
-function pct(n: number, d: number) {
-  return d ? `${Math.round((n / d) * 100)}%` : "–";
+function EditCompany({ c, onClose, onSaved }: { c: Company; onClose: () => void; onSaved: () => void }) {
+  const toast = useToast();
+  const [f, setF] = useState({ name: c.name, oneLiner: c.oneLiner ?? "", sector: c.sector ?? "", hq: c.hq ?? "", stage: c.stage ?? "", careersUrl: c.careersUrl ?? "", linkedinUrl: c.linkedinUrl ?? "" });
+  const [busy, setBusy] = useState(false);
+  const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await api(`/api/team/companies/${c.id}`, { method: "PUT", json: f });
+      toast(`${f.name} saved.`);
+      onSaved();
+      onClose();
+    } catch (x) {
+      toast((x as Error).message);
+      setBusy(false);
+    }
+  };
+  const field = (k: keyof typeof f, label: string, type = "text") => (
+    <label className="field">
+      <span>{label}</span>
+      <input className="input" type={type} value={f[k]} onChange={set(k)} required={k === "name"} />
+    </label>
+  );
+  return (
+    <Dialog title={`Edit ${c.name}`} onClose={onClose}>
+      <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        {field("name", "Company name")}
+        {field("oneLiner", "One-line description")}
+        <div className="grid2" style={{ gap: 10 }}>
+          {field("sector", "Sector")}
+          {field("stage", "Latest round")}
+        </div>
+        {field("hq", "Headquarters")}
+        {field("careersUrl", "Careers page", "url")}
+        {field("linkedinUrl", "LinkedIn company page", "url")}
+        <p className="small muted">Funding figures change through Update Bridge data, so every number keeps its source.</p>
+        <div className="acts">
+          <button type="button" className="btn ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="btn accent" disabled={busy || !f.name.trim()}>
+            Save
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
 }
 
-function Metrics() {
-  const { db, events, localUsers } = useBridge();
-  const { start, end } = thisWeekRange();
-  const inWeek = (iso: string) => new Date(iso) >= start && new Date(iso) < end;
-
-  const compute = (userIds: Set<string>, sample: boolean) => {
-    const ints = db.interactions.filter((i) => userIds.has(i.userId));
-    const weekInts = ints.filter((i) => inWeek(i.date));
-    const active = new Set(weekInts.map((i) => i.userId));
-    const setupDone = [...userIds].filter((id) => db.profiles.some((p) => p.userId === id) || (sample && id.startsWith("u-s"))).length;
-    const savedUsers = new Set(db.saved.filter((s) => userIds.has(s.userId)).map((s) => s.userId)).size;
-    const draftUsers = new Set([...events.filter((e) => userIds.has(e.userId) && e.type === "draft_opened").map((e) => e.userId), ...(sample ? ints.filter((i) => i.userId.startsWith("u-s") && i.type === "Message sent").map((i) => i.userId) : [])]).size;
-    const drafts = events.filter((e) => userIds.has(e.userId) && e.type === "draft_opened").length + (sample ? ints.filter((i) => i.userId.startsWith("u-s") && i.type === "Message sent").length : 0);
-    const sent = ints.filter((i) => i.type === "Message sent").length;
-    const replies = ints.filter((i) => i.type === "Reply" || i.type === "Coffee chat").length;
-    const interestSignups = db.interest.filter((e) => userIds.has(e.userId) && !e.removed).length;
-    return { users: userIds.size, active: active.size, perActive: active.size ? weekInts.length / active.size : 0, setupDone, savedUsers, draftUsers, drafts, sent, replies, interestSignups };
+/** Edit a speaker (queue entry or live tie): name, title, event, and for queue entries the company they belong to. */
+function EditSpeaker({
+  title,
+  initial,
+  withCompany,
+  onClose,
+  onSave,
+}: {
+  title: string;
+  initial: { name: string; title: string; eventName: string; eventDate: string; companyId: string };
+  withCompany: boolean;
+  onClose: () => void;
+  onSave: (f: { name: string; title: string; eventName: string; eventDate: string; companyId: string }) => Promise<void>;
+}) {
+  const { db } = useBridge();
+  const toast = useToast();
+  const [f, setF] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (f.eventDate && !/^\d{4}-\d{2}(-\d{2})?$/.test(f.eventDate)) return toast("Use a date like 2026-12-08.");
+    setBusy(true);
+    try {
+      await onSave(f);
+      onClose();
+    } catch (x) {
+      toast((x as Error).message);
+      setBusy(false);
+    }
   };
-  const mine = compute(new Set(localUsers.map((u) => u.id)), false);
-  const all = compute(new Set(db.users.map((u) => u.id)), true);
-
-  const loads = db.people
-    .filter((p) => !p.optedOut)
-    .map((p) => ({ p, n: messagesLast7(p.id, db.interactions) }))
-    .filter((x) => x.n > 0)
-    .sort((a, b) => b.n - a.n);
-  const cardCount = db.companies.length + db.roles.filter((r) => !r.closed).length;
-  const flaggedCards = new Set(db.flags.filter((f) => f.targetType !== "Person").map((f) => f.targetType + f.targetId)).size;
-  const liveAges = db.roles.filter((r) => roleStatus(r) === "Live").map((r) => daysSince(r.lastVerified));
-
-  const rows: [string, string, string][] = [
-    ["Students who signed in with a CBS email", String(mine.users), String(all.users)],
-    ["% who finished set-up", pct(mine.setupDone, mine.users), pct(all.setupDone, all.users)],
-    ["% who saved at least one company", pct(mine.savedUsers, mine.users), pct(all.savedUsers, all.users)],
-    ["% who drafted a message", pct(mine.draftUsers, mine.users), pct(all.draftUsers, all.users)],
-    ["% of drafts marked as sent", pct(mine.sent, mine.drafts), pct(all.sent, all.drafts)],
-    ["Replies and coffee chats per message sent", mine.sent ? (mine.replies / mine.sent).toFixed(2) : "–", all.sent ? (all.replies / all.sent).toFixed(2) : "–"],
-    ["Interest-list sign-ups", String(mine.interestSignups), String(all.interestSignups)],
-  ];
-
+  const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setF({ ...f, [k]: e.target.value });
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-      <div className="tiles">
-        <div className="tile">
-          <div className="n">{all.active}</div>
-          <div className="l">
-            <b>North Star:</b> weekly active seekers (at least one outreach action this week)
-          </div>
+    <Dialog title={title} onClose={onClose}>
+      <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="grid2" style={{ gap: 10 }}>
+          <label className="field">
+            <span>Name</span>
+            <input className="input" value={f.name} onChange={set("name")} required />
+          </label>
+          <label className="field">
+            <span>Title</span>
+            <input className="input" value={f.title} onChange={set("title")} />
+          </label>
         </div>
-        <div className="tile">
-          <div className="n">{all.perActive.toFixed(1)}</div>
-          <div className="l">outreach actions per active student this week</div>
+        <label className="field">
+          <span>Event</span>
+          <input className="input" value={f.eventName} onChange={set("eventName")} />
+        </label>
+        <label className="field">
+          <span>Event date</span>
+          <input className="input" value={f.eventDate} onChange={set("eventDate")} placeholder="2026-12-08" />
+        </label>
+        {withCompany && (
+          <label className="field">
+            <span>Company in Bridge</span>
+            <select className="select" value={f.companyId} onChange={set("companyId")}>
+              <option value="">Not in Bridge yet</option>
+              {[...db.companies]
+                .sort((a, b) => a.name.localeCompare(b.name))
+                .map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+            </select>
+          </label>
+        )}
+        <div className="acts">
+          <button type="button" className="btn ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="btn accent" disabled={busy || !f.name.trim()}>
+            Save
+          </button>
         </div>
-        <div className="tile">
-          <div className="n">{mine.active}</div>
-          <div className="l">active seekers in this browser</div>
-        </div>
-        <div className={`tile${loads[0]?.n >= CONTACT_LOAD_NUDGE ? " alert" : ""}`}>
-          <div className="n">{loads[0]?.n ?? 0}</div>
-          <div className="l">most messages any contact got this week{loads[0] ? ` (${loads[0].p.name})` : ""}</div>
-        </div>
-      </div>
+      </form>
+    </Dialog>
+  );
+}
 
-      <div className="grid2">
-        <div className="panel">
-          <h2 style={{ fontSize: 18, marginBottom: 10 }}>Funnel</h2>
-          <table className="t">
-            <thead>
-              <tr>
-                <th>Step</th>
-                <th className="num">This browser</th>
-                <th className="num">With sample</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map(([l, a, b]) => (
-                <tr key={l}>
-                  <td>{l}</td>
-                  <td className="num">{a}</td>
-                  <td className="num">{b}</td>
+/** Live speaker ties, curated or approved from the queue: edit them, take them down, put them back. */
+function SpeakerTies({ o, reload }: { o: Overview; reload: () => void }) {
+  const { reload: reloadApp } = useBridge();
+  const toast = useToast();
+  const [editing, setEditing] = useState<SpeakerTie | null>(null);
+  const put = async (t: SpeakerTie, json: Record<string, unknown>, msg: string) => {
+    try {
+      await api(`/api/team/speaker-ties/${t.person_id}`, { method: "PUT", json });
+      toast(msg);
+      reload();
+      reloadApp();
+    } catch (x) {
+      toast((x as Error).message);
+    }
+  };
+  if (!o.speakerTies.length) return null;
+  return (
+    <div className="panel">
+      <h2 style={{ fontSize: 17, marginBottom: 4 }}>Speaker ties on Bridge ({o.speakerTies.filter((t) => t.card_kind === "speaker").length} live)</h2>
+      <p className="small muted" style={{ marginBottom: 8 }}>
+        What students see. Taking a tie down hides the person everywhere; putting it back restores it.
+      </p>
+      <div className="tablewrap">
+        <table className="t">
+          <thead>
+            <tr>
+              <th>Speaker</th>
+              <th>Company</th>
+              <th>Event</th>
+              <th>Status</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {o.speakerTies.map((t) => {
+              const live = t.card_kind === "speaker";
+              return (
+                <tr key={t.person_id}>
+                  <td>
+                    <b>{t.name}</b>
+                    <div className="small muted">{t.current_title}</div>
+                  </td>
+                  <td>{t.company_name ? <Link to={`/companies/${t.company_id}`}>{t.company_name}</Link> : t.company_id}</td>
+                  <td>
+                    <span className="small">{t.event_name ?? "–"}</span>
+                    <div className="small muted">{[t.club ? clubShort(t.club) : "", t.event_date].filter(Boolean).join(" · ")}</div>
+                  </td>
+                  <td>{live ? <span className="pill good">Live</span> : <span className="pill grey">Taken down</span>}</td>
+                  <td style={{ whiteSpace: "nowrap" }}>
+                    <button className="btn ghost sm" onClick={() => setEditing(t)}>
+                      Edit
+                    </button>{" "}
+                    <button
+                      className="btn ghost sm"
+                      onClick={() =>
+                        (live ? window.confirm(`Take down ${t.name}'s speaker tie? Students won't see this person until you put it back.`) : true) &&
+                        put(t, { hidden: live }, live ? `${t.name} is taken down.` : `${t.name} is live again.`)
+                      }
+                    >
+                      {live ? "Take down" : "Put back"}
+                    </button>
+                  </td>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          <h2 style={{ fontSize: 18 }}>Guardrails</h2>
-          <div>
-            <div className="sec-title">Messages per contact this week</div>
-            <div className="bars">
-              {loads.slice(0, 6).map(({ p, n }) => (
-                <div className="barrow" key={p.id}>
-                  <span>{p.name}</span>
-                  <span>
-                    <i style={{ width: `${Math.max(4, (n / Math.max(loads[0].n, CONTACT_LOAD_NUDGE)) * 100)}%`, background: n >= CONTACT_LOAD_NUDGE ? "var(--strong)" : undefined }} />
-                  </span>
-                  <span>{n}</span>
-                </div>
-              ))}
-            </div>
-            <p className="small muted" style={{ marginTop: 6 }}>
-              At {CONTACT_LOAD_NUDGE}+ a week the person drawer nudges students toward the interest list. If a contact stays above {CONTACT_LOAD_NUDGE}, make the interest list the default route for that company.
-            </p>
-          </div>
-          <div className="stat-row">
-            <div className="stat">
-              <div className="n">{pct(flaggedCards, cardCount)}</div>
-              <div className="l">of company and role cards flagged as wrong</div>
-            </div>
-            <div className="stat">
-              <div className="n">{liveAges.length ? Math.max(...liveAges) : 0} d</div>
-              <div className="l">longest since a live role was verified</div>
-            </div>
-          </div>
-        </div>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
+      {editing && (
+        <EditSpeaker
+          title={`Edit ${editing.name}`}
+          withCompany={false}
+          initial={{ name: editing.name, title: editing.current_title ?? "", eventName: editing.event_name ?? "", eventDate: editing.event_date ?? "", companyId: editing.company_id }}
+          onClose={() => setEditing(null)}
+          onSave={async (f) => {
+            await api(`/api/team/speaker-ties/${editing.person_id}`, { method: "PUT", json: { name: f.name, title: f.title, eventName: f.eventName, eventDate: f.eventDate } });
+            toast(`${f.name} saved.`);
+            reload();
+            reloadApp();
+          }}
+        />
+      )}
     </div>
   );
 }

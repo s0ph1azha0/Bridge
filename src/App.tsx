@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useBridge } from "./lib/store";
-import { BridgeMark, Icon } from "./components/ui";
+import { REMOVE_URL } from "./lib/compute";
+import { BridgeMark } from "./components/ui";
+import { Icon } from "./components/icons";
 import PersonDrawer from "./components/PersonDrawer";
 import SignIn from "./pages/SignIn";
 import Setup from "./pages/Setup";
@@ -12,7 +14,8 @@ import NetworkMap from "./pages/NetworkMap";
 import Pipeline from "./pages/Pipeline";
 import TeamOps from "./pages/TeamOps";
 import CmcTotals from "./pages/CmcTotals";
-import ForYou from "./pages/ForYou";
+import HowWeCount from "./pages/HowWeCount";
+import RemoveMe from "./pages/RemoveMe";
 
 export default function App() {
   const { pathname } = useLocation();
@@ -22,11 +25,12 @@ export default function App() {
   return (
     <Routes>
       <Route path="/signin" element={<SignIn />} />
+      <Route path="/remove" element={<RemoveMe />} />
       <Route element={<RequireUser />}>
         <Route path="/setup" element={<Setup />} />
         <Route element={<Shell />}>
-          <Route path="/" element={<Navigate to="/for-you" replace />} />
-          <Route path="/for-you" element={<ForYou />} />
+          <Route path="/" element={<Navigate to="/map" replace />} />
+          <Route path="/for-you" element={<Navigate to="/map" replace />} />
           <Route path="/companies" element={<Directory />} />
           <Route path="/companies/:id" element={<CompanyPage />} />
           <Route path="/companies/:id/interest" element={<InterestConfirm />} />
@@ -34,7 +38,8 @@ export default function App() {
           <Route path="/pipeline" element={<Pipeline />} />
           <Route path="/team" element={<TeamOps />} />
           <Route path="/cmc" element={<CmcTotals />} />
-          <Route path="*" element={<Navigate to="/companies" replace />} />
+          <Route path="/how" element={<HowWeCount />} />
+          <Route path="*" element={<Navigate to="/map" replace />} />
         </Route>
       </Route>
     </Routes>
@@ -43,15 +48,23 @@ export default function App() {
 
 /** Screen 0 gate: CBS email sign-in. Screen 1 gate: set-up shows once, when no Profile exists. */
 function RequireUser() {
-  const { user, profile } = useBridge();
+  const { user, profile, status, error, reload } = useBridge();
   const { pathname } = useLocation();
+  if (status === "loading") return <div className="loading" role="status">Loading Bridge…</div>;
+  if (status === "error")
+    return (
+      <div className="loading">
+        <p>{error ?? "Bridge couldn't load."}</p>
+        <button className="btn" onClick={reload}>Try again</button>
+      </div>
+    );
   if (!user) return <Navigate to="/signin" replace />;
   if (!profile && pathname !== "/setup") return <Navigate to="/setup" replace />;
   return <Outlet />;
 }
 
 function Shell() {
-  const { user, mySaved, signOut, resetAll, setRole } = useBridge();
+  const { user, isTeam, mySaved, signOut, error, clearError } = useBridge();
   const [params] = useSearchParams();
   const personId = params.get("person");
   const [open, setOpen] = useState(false);
@@ -72,25 +85,22 @@ function Shell() {
     <>
       <div className="bar">
         <div className="wrap">
-          <Link to="/for-you" className="brand" aria-label="Project Bridge home">
+          <Link to="/map" className="brand" aria-label="Unicorn Bridge home">
             <BridgeMark />
-            <b>Project Bridge</b>
+            <b>Unicorn Bridge</b>
           </Link>
           <nav className="nav" aria-label="Main">
-            <NavLink to="/for-you">{Icon.door()}For you</NavLink>
-            <NavLink to="/companies">{Icon.building()}Companies</NavLink>
             <NavLink to="/map">{Icon.map()}Network map</NavLink>
+            <NavLink to="/companies">{Icon.building()}Companies</NavLink>
             <NavLink to="/pipeline">
               {Icon.pipeline()}My pipeline{mySaved.length > 0 && <span className="count">{mySaved.length}</span>}
             </NavLink>
-            <NavLink to="/cmc" className="navcmc">
-              {Icon.chart()}CMC view
-            </NavLink>
           </nav>
           <span className="spacer" />
-          <span className="sample wide" title="All companies, people and other students are fictional">
-            Sample data
-          </span>
+          {/* The CMC's own space: set apart beside the account menu. */}
+          <NavLink to="/cmc" className="navcmc" title="Career Management Center view (admin)">
+            {Icon.shield()}CMC
+          </NavLink>
           <div className="menu" ref={menuRef}>
             <button onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-haspopup="menu">
               <span className="avatar me">{ini}</span>
@@ -103,22 +113,14 @@ function Shell() {
                   <div className="small muted">{user!.email}</div>
                 </div>
                 <Link to="/setup" role="menuitem">Edit my set-up</Link>
-                <button role="menuitem" onClick={() => { signOut(); nav("/signin"); }}>Sign out</button>
-                <hr />
-                <div className="label">Prototype</div>
-                <Link to="/team" role="menuitem" onClick={() => setRole("Product team")}>Product team view</Link>
-                <Link to="/cmc" role="menuitem" onClick={() => setRole("CMC viewer")}>CMC view</Link>
-                <button
-                  role="menuitem"
-                  onClick={() => {
-                    if (confirm("Clear everything saved in this browser and start a fresh session for the next interviewee?")) {
-                      resetAll();
-                      nav("/signin");
-                    }
-                  }}
-                >
-                  Reset for the next interview
-                </button>
+                <button role="menuitem" onClick={() => { signOut().then(() => nav("/signin")); }}>Sign out</button>
+                {isTeam && (
+                  <>
+                    <hr />
+                    <div className="label">Bridge team</div>
+                    <Link to="/team" role="menuitem">Product team view</Link>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -133,23 +135,28 @@ function Shell() {
 
       <footer className="foot">
         <div className="wrap">
-          <span>Project Bridge prototype · CBS Prompt to Product, Team 12</span>
-          <span>All companies and people are fictional sample data.</span>
+          <span>Unicorn Bridge · CBS Prompt to Product, Team 12</span>
+          <span>Public professional information only. Every fact shows its source and date.</span>
           <span style={{ flex: 1 }} />
-          <Link to="/team">Product team view</Link>
-          <Link to="/cmc">CMC view</Link>
+          <Link to="/how">How Bridge counts</Link>
+          <a href={REMOVE_URL}>Listed here? Ask to be removed</a>
+          {isTeam && <Link to="/team">Product team view</Link>}
         </div>
       </footer>
 
       <nav className="tabbar" aria-label="Main">
-        <NavLink to="/for-you">{Icon.door()}For you</NavLink>
-        <NavLink to="/companies">{Icon.building()}Companies</NavLink>
         <NavLink to="/map">{Icon.map()}Network</NavLink>
+        <NavLink to="/companies">{Icon.building()}Companies</NavLink>
         <NavLink to="/pipeline">{Icon.pipeline()}Pipeline</NavLink>
-        <NavLink to="/cmc">{Icon.chart()}CMC</NavLink>
+        <NavLink to="/cmc">{Icon.shield()}CMC</NavLink>
       </nav>
 
       {personId && <PersonDrawer personId={personId} />}
+      {error && (
+        <div className="errbar" role="alert">
+          {error} <button className="linkbtn" onClick={clearError}>Dismiss</button>
+        </div>
+      )}
     </>
   );
 }
